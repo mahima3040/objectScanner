@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreImage
 import UIKit
 
 @MainActor
@@ -7,10 +8,17 @@ final class CameraService: NSObject, ObservableObject {
 
     @Published private(set) var availability: Availability = .checking
     @Published private(set) var isCapturing = false
+    @Published private(set) var liveDetections: [DetectedObject] = []
+    @Published private(set) var liveFrameSize: CGSize = .zero
     // Accessed only on sessionQueue after setup; AVFoundation sessions are not Sendable.
     nonisolated(unsafe) let session = AVCaptureSession()
     nonisolated(unsafe) private let output = AVCapturePhotoOutput()
+    nonisolated(unsafe) private let videoOutput = AVCaptureVideoDataOutput()
     private let sessionQueue = DispatchQueue(label: "ObjectScanner.camera.session")
+    private let detectionQueue = DispatchQueue(label: "ObjectScanner.camera.detection", qos: .userInitiated)
+    private let detector: any ObjectDetecting = ObjectDetectionService()
+    private let ciContext = CIContext()
+    nonisolated(unsafe) private var liveDetectionInFlight = false
     private var completion: ((UIImage) -> Void)?
     // Photo delegate callbacks run outside MainActor. A single capture is allowed at a time.
     nonisolated(unsafe) private var processedImage: UIImage?
@@ -30,7 +38,11 @@ final class CameraService: NSObject, ObservableObject {
     }
 
     func start() { sessionQueue.async { if !self.session.isRunning { self.session.startRunning() } } }
-    func stop() { sessionQueue.async { if self.session.isRunning { self.session.stopRunning() } } }
+    func stop() {
+        liveDetections = []
+        liveFrameSize = .zero
+        sessionQueue.async { if self.session.isRunning { self.session.stopRunning() } }
+    }
 
     func capture(completion: @escaping (UIImage) -> Void) {
         self.completion = completion
@@ -68,12 +80,21 @@ final class CameraService: NSObject, ObservableObject {
             self.session.sessionPreset = .high
             guard let device = AVCaptureDevice.default(for: .video),
                   let input = try? AVCaptureDeviceInput(device: device),
-                  self.session.canAddInput(input), self.session.canAddOutput(self.output) else {
+                  self.session.canAddInput(input),
+                  self.session.canAddOutput(self.output),
+                  self.session.canAddOutput(self.videoOutput) else {
                 self.session.commitConfiguration()
                 Task { @MainActor in self.availability = .unavailable }; return
             }
             self.session.addInput(input)
             self.session.addOutput(self.output)
+            self.videoOutput.alwaysDiscardsLateVideoFrames = true
+            self.videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            self.videoOutput.setSampleBufferDelegate(self, queue: self.detectionQueue)
+            self.session.addOutput(self.videoOutput)
+            if let connection = self.videoOutput.connection(with: .video), connection.isVideoRotationAngleSupported(90) {
+                connection.videoRotationAngle = 90
+            }
             self.session.commitConfiguration()
             self.session.startRunning()
             Task { @MainActor in self.availability = .ready }
@@ -113,5 +134,48 @@ extension CameraService: AVCapturePhotoCaptureDelegate {
                 self.completion = nil
             }
         }
+    }
+}
+
+extension CameraService: AVCaptureVideoDataOutputSampleBufferDelegate {
+    nonisolated func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        // This delegate runs on detectionQueue. Keep at most one model prediction active so
+        // video frames never accumulate and the camera preview stays responsive.
+        guard !liveDetectionInFlight,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        liveDetectionInFlight = true
+
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else {
+            liveDetectionInFlight = false
+            return
+        }
+        let frameSize = CGSize(width: cgImage.width, height: cgImage.height)
+        let service = self
+        let detector = detector
+        let detectionQueue = detectionQueue
+
+        Task.detached(priority: .userInitiated) { [service, detector, detectionQueue] in
+            defer { detectionQueue.async { service.liveDetectionInFlight = false } }
+            do {
+                let detections = try await detector.detect(in: cgImage, minimumConfidence: 0.35)
+                await service.publishLiveDetections(detections, frameSize: frameSize)
+            } catch {
+                // Live inference is best-effort. The preview and still-photo capture remain
+                // usable even if a single frame or model prediction fails.
+                await service.clearLiveDetections()
+            }
+        }
+    }
+
+    private func publishLiveDetections(_ detections: [DetectedObject], frameSize: CGSize) {
+        guard !isCapturing else { return }
+        liveFrameSize = frameSize
+        liveDetections = detections
+    }
+
+    private func clearLiveDetections() {
+        guard !isCapturing else { return }
+        liveDetections = []
     }
 }

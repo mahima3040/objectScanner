@@ -36,17 +36,21 @@ final class ScannerViewModel: ObservableObject {
         catch { state = .error(.invalidImage) }
     }
 
-    func scan() {
+    func scan(template: ObjectTemplate? = nil) {
         guard let image else { state = .error(.invalidImage); return }
         guard scanTask == nil else { state = .error(.alreadyScanning); return }
+        let templateLabels = template.map { Set($0.objects.map { $0.label.lowercased() }) }
         state = .scanning
         scanTask = Task { [weak self, detector] in
             defer { self?.scanTask = nil }
             do {
                 let objects = try await detector.detect(in: image, minimumConfidence: self?.minimumConfidence ?? 0.35)
                 guard !Task.isCancelled else { return }
-                self?.detections = objects
-                self?.state = objects.isEmpty ? .error(.noObjectsFound) : .results
+                let filtered = templateLabels.map { labels in
+                    objects.filter { labels.contains($0.label.lowercased()) }
+                } ?? objects
+                self?.detections = filtered
+                self?.state = filtered.isEmpty ? .error(.noObjectsFound) : .results
             } catch let error as AppError { self?.state = .error(error) }
             catch { self?.state = .error(.detectionFailed) }
         }

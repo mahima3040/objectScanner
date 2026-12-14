@@ -4,6 +4,7 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var viewModel = ScannerViewModel()
+    @StateObject private var templateSelection = TemplateSelectionStore()
     @AppStorage("hasSeenOnboarding") private var hasSeenOnboarding = false
     @State private var showingCamera = false
     @State private var showingPrivacy = false
@@ -16,7 +17,7 @@ struct ContentView: View {
             AppTheme.background.ignoresSafeArea()
             TabView {
                 NavigationStack {
-                    ScanView(viewModel: viewModel, showingCamera: $showingCamera, showingPrivacy: $showingPrivacy, scanTitle: $scanTitle, scanNote: $scanNote)
+                    ScanView(viewModel: viewModel, templateSelection: templateSelection, showingCamera: $showingCamera, showingPrivacy: $showingPrivacy, scanTitle: $scanTitle, scanNote: $scanNote)
                 }
                 .toolbarBackground(AppTheme.background, for: .navigationBar)
                 .toolbarBackground(.visible, for: .navigationBar)
@@ -25,11 +26,15 @@ struct ContentView: View {
                     .toolbarBackground(AppTheme.background, for: .navigationBar)
                     .toolbarBackground(.visible, for: .navigationBar)
                     .tabItem { Label("History", systemImage: "clock.arrow.circlepath") }
+                NavigationStack { TemplatesView(selection: templateSelection) }
+                    .toolbarBackground(AppTheme.background, for: .navigationBar)
+                    .toolbarBackground(.visible, for: .navigationBar)
+                    .tabItem { Label("Templates", systemImage: "square.stack.3d.up") }
             }
             .background(AppTheme.background)
         }
         .tint(AppTheme.primaryGreen)
-        .fullScreenCover(isPresented: $showingCamera) { CameraCaptureView { viewModel.useCapturedPhoto($0) } }
+        .fullScreenCover(isPresented: $showingCamera) { CameraCaptureView(templateSelection: templateSelection) { viewModel.useCapturedPhoto($0) } }
         .fullScreenCover(isPresented: $showingPrivacy) { PrivacyCenterView() }
         .fullScreenCover(isPresented: Binding(get: { !hasSeenOnboarding }, set: { if !$0 { hasSeenOnboarding = true } })) {
             OnboardingView { hasSeenOnboarding = true }
@@ -38,8 +43,137 @@ struct ContentView: View {
     }
 }
 
+private struct TemplatesView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Query(sort: \ObjectTemplate.updatedAt, order: .reverse) private var templates: [ObjectTemplate]
+    @ObservedObject var selection: TemplateSelectionStore
+    @State private var showingNewTemplate = false
+    @State private var editingTemplate: ObjectTemplate?
+
+    var body: some View {
+        Group {
+            if templates.isEmpty {
+                ContentUnavailableView("No templates", systemImage: "square.stack.3d.up", description: Text("Create a template to focus detection on specific objects and instructions."))
+            } else {
+                List {
+                    Section {
+                        Button {
+                            selection.selectedTemplate = nil
+                        } label: {
+                            HStack { Label("All detected objects", systemImage: "viewfinder"); Spacer(); if selection.selectedTemplate == nil { Image(systemName: "checkmark").foregroundStyle(AppTheme.primaryGreen) } }
+                        }
+                    } header: { Text("Active detection") }
+                    Section("Saved templates") {
+                        ForEach(templates) { template in
+                            HStack {
+                                Button { selection.selectedTemplate = template } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(template.name).font(.headline)
+                                        Text(template.objects.sorted { $0.position < $1.position }.map(\.label.capitalized).joined(separator: ", ")).lineLimit(1).font(.subheadline).foregroundStyle(AppTheme.mutedText)
+                                    }
+                                    Spacer()
+                                    if selection.selectedTemplate?.id == template.id { Image(systemName: "checkmark.circle.fill").foregroundStyle(AppTheme.primaryGreen) }
+                                }.buttonStyle(.plain)
+                                Button { editingTemplate = template } label: { Image(systemName: "pencil") }.buttonStyle(.borderless).accessibilityLabel("Edit \(template.name)")
+                            }
+                            .swipeActions { Button(role: .destructive) { delete(template) } label: { Label("Delete", systemImage: "trash") } }
+                        }
+                    }
+                }
+                .listStyle(.insetGrouped)
+            }
+        }
+        .background(AppTheme.background.ignoresSafeArea())
+        .navigationTitle("Templates")
+        .toolbar { ToolbarItem(placement: .topBarTrailing) { Button { showingNewTemplate = true } label: { Image(systemName: "plus") }.accessibilityLabel("Create template") } }
+        .sheet(isPresented: $showingNewTemplate) { TemplateEditor(template: nil) }
+        .sheet(item: $editingTemplate) { TemplateEditor(template: $0) }
+    }
+
+    private func delete(_ template: ObjectTemplate) {
+        if selection.selectedTemplate?.id == template.id { selection.selectedTemplate = nil }
+        modelContext.delete(template)
+        try? modelContext.save()
+    }
+}
+
+private struct TemplateEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+    let template: ObjectTemplate?
+    @State private var name: String
+    @State private var entries: [TemplateDraftObject]
+    @State private var showingValidation = false
+
+    init(template: ObjectTemplate?) {
+        self.template = template
+        _name = State(initialValue: template?.name ?? "")
+        _entries = State(initialValue: template?.objects.sorted { $0.position < $1.position }.map { TemplateDraftObject(id: $0.id, label: $0.label, instruction: $0.instruction) } ?? [])
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Template") { TextField("Template name", text: $name) }
+                Section("Objects and instructions") {
+                    ForEach($entries) { $entry in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Picker("Object", selection: $entry.label) {
+                                ForEach(ObjectDetectionService.supportedLabels, id: \.self) { Text($0.capitalized).tag($0) }
+                            }
+                            TextField("Instruction", text: $entry.instruction, axis: .vertical).lineLimit(1...3)
+                        }
+                    }
+                    .onDelete { entries.remove(atOffsets: $0) }
+                    Button { entries.append(TemplateDraftObject(label: ObjectDetectionService.supportedLabels[0], instruction: "")) } label: { Label("Add Object", systemImage: "plus.circle.fill") }
+                }
+            }
+            .navigationTitle(template == nil ? "New Template" : "Edit Template")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("Save") { save() } }
+            }
+            .alert("Add a template name, at least one object, and an instruction for every object.", isPresented: $showingValidation) { Button("OK", role: .cancel) {} }
+        }
+    }
+
+    private func save() {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, !entries.isEmpty, entries.allSatisfy({ !$0.instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+            showingValidation = true
+            return
+        }
+        let target = template ?? ObjectTemplate(name: trimmedName)
+        if template == nil { modelContext.insert(target) }
+        target.name = trimmedName
+        target.updatedAt = .now
+        for object in target.objects { modelContext.delete(object) }
+        target.objects = entries.enumerated().map { index, entry in
+            let object = TemplateObject(label: entry.label, instruction: entry.instruction.trimmingCharacters(in: .whitespacesAndNewlines), position: index, template: target)
+            modelContext.insert(object)
+            return object
+        }
+        try? modelContext.save()
+        dismiss()
+    }
+}
+
+private struct TemplateDraftObject: Identifiable {
+    let id: UUID
+    var label: String
+    var instruction: String
+
+    init(id: UUID = UUID(), label: String, instruction: String) {
+        self.id = id
+        self.label = label
+        self.instruction = instruction
+    }
+}
+
 private struct ScanView: View {
     @ObservedObject var viewModel: ScannerViewModel
+    @ObservedObject var templateSelection: TemplateSelectionStore
     @Binding var showingCamera: Bool
     @Binding var showingPrivacy: Bool
     @Binding var scanTitle: String
@@ -123,7 +257,14 @@ private struct ScanView: View {
     }
 
     private func imagePreview(_ image: UIImage) -> some View {
-        ZStack { Image(uiImage: image).resizable().scaledToFit(); BoundingBoxOverlay(detections: viewModel.detections, imageSize: image.size) }
+        ZStack {
+            Image(uiImage: image).resizable().scaledToFit()
+            BoundingBoxOverlay(
+                detections: viewModel.detections,
+                imageSize: image.size,
+                instructionForLabel: { templateSelection.instruction(for: $0) }
+            )
+        }
             .frame(maxWidth: .infinity, minHeight: 230, maxHeight: 470)
             .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -133,7 +274,7 @@ private struct ScanView: View {
     private var scanActions: some View {
         VStack(spacing: 10) {
             if viewModel.state != .results {
-                Button { viewModel.scan() } label: { Label("Detect Objects", systemImage: "sparkles").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).tint(AppTheme.primaryGreen).controlSize(.large).disabled(viewModel.state == .scanning)
+                Button { viewModel.scan(template: templateSelection.selectedTemplate) } label: { Label("Detect Objects", systemImage: "sparkles").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).tint(AppTheme.primaryGreen).controlSize(.large).disabled(viewModel.state == .scanning)
             }
             PhotosPicker(selection: $viewModel.selectedItem, matching: .images) { Label("Choose Another Photo", systemImage: "photo").frame(maxWidth: .infinity) }.buttonStyle(.bordered).tint(AppTheme.primaryGreen)
         }
@@ -156,7 +297,7 @@ private struct ScanView: View {
                 TextField("Scan title (optional)", text: $scanTitle).textFieldStyle(.roundedBorder)
                 TextField("Add a note (optional)", text: $scanNote, axis: .vertical).textFieldStyle(.roundedBorder).lineLimit(2...4)
                 ForEach(viewModel.detections) { detection in
-                    HStack { VStack(alignment: .leading) { Text(detection.label.capitalized).fontWeight(.semibold); Text(confidenceText(detection.confidence)).font(.caption).foregroundStyle(AppTheme.mutedText) }; Spacer(); Button(role: .destructive) { viewModel.removeDetection(detection) } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel("Remove \(detection.label)") }.padding(.vertical, 3)
+                    HStack { VStack(alignment: .leading) { Text(detection.label.capitalized).fontWeight(.semibold); Text(confidenceText(detection.confidence)).font(.caption).foregroundStyle(AppTheme.mutedText); if let instruction = templateSelection.instruction(for: detection.label) { Text(instruction).font(.subheadline).foregroundStyle(AppTheme.text) } }; Spacer(); Button(role: .destructive) { viewModel.removeDetection(detection) } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel("Remove \(detection.label)") }.padding(.vertical, 3)
                 }
                 Button {
                     do {

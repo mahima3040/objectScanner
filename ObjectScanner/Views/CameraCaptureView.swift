@@ -2,6 +2,7 @@ import AVFoundation
 import SwiftUI
 
 struct CameraCaptureView: View {
+    @ObservedObject var templateSelection: TemplateSelectionStore
     let onUsePhoto: (UIImage) -> Void
     @Environment(\.dismiss) private var dismiss
     @StateObject private var camera = CameraService()
@@ -45,6 +46,13 @@ struct CameraCaptureView: View {
             ZStack(alignment: .bottom) {
                 
                 CameraPreview(session: camera.session).ignoresSafeArea(edges: .bottom)
+                BoundingBoxOverlay(
+                    detections: templateSelection.filters(camera.liveDetections),
+                    imageSize: camera.liveFrameSize,
+                    contentMode: .fill,
+                    instructionForLabel: { templateSelection.instruction(for: $0) }
+                )
+                    .ignoresSafeArea(edges: .bottom)
                 Button { camera.capture { capturedImage = $0 } } label: {
                     Group {
                         if camera.isCapturing { ProgressView().tint(.white) }

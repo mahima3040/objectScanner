@@ -4,16 +4,21 @@ import UIKit
 
 protocol ObjectDetecting: Sendable {
     func detect(in image: UIImage, minimumConfidence: Float) async throws -> [DetectedObject]
+    func detect(in cgImage: CGImage, minimumConfidence: Float) async throws -> [DetectedObject]
 }
 
 /// Decodes the verified YOLO11n Core ML export: image + thresholds -> coordinates and confidence arrays.
 final class ObjectDetectionService: ObjectDetecting, @unchecked Sendable {
     private var model: MLModel?
     private let modelLock = NSLock()
-    private let labels = ["person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light", "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove", "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup", "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange", "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch", "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush"]
+    static let supportedLabels = ["person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light", "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove", "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup", "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange", "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch", "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush"]
 
     func detect(in image: UIImage, minimumConfidence: Float) async throws -> [DetectedObject] {
         guard let cgImage = image.cgImage else { throw AppError.invalidImage }
+        return try await detect(in: cgImage, minimumConfidence: minimumConfidence)
+    }
+
+    func detect(in cgImage: CGImage, minimumConfidence: Float) async throws -> [DetectedObject] {
         let letterboxed = try LetterboxedImage(cgImage: cgImage, side: 640)
         let input = try MLFeatureValue(cgImage: letterboxed.image, pixelsWide: 640, pixelsHigh: 640, pixelFormatType: kCVPixelFormatType_32ARGB, options: nil)
         let provider = try MLDictionaryFeatureProvider(dictionary: [
@@ -43,10 +48,10 @@ final class ObjectDetectionService: ObjectDetecting, @unchecked Sendable {
 
     private func decode(coordinates: MLMultiArray, confidence: MLMultiArray, contentRect: CGRect, minimumConfidence: Float) -> [DetectedObject] {
         guard coordinates.shape.count == 2, confidence.shape.count == 2,
-              coordinates.shape[1].intValue == 4, confidence.shape[1].intValue == labels.count else { return [] }
+              coordinates.shape[1].intValue == 4, confidence.shape[1].intValue == Self.supportedLabels.count else { return [] }
         let count = min(coordinates.shape[0].intValue, confidence.shape[0].intValue)
         return (0..<count).compactMap { index -> DetectedObject? in
-            let scores = (0..<labels.count).map { value(confidence, row: index, column: $0) }
+            let scores = (0..<Self.supportedLabels.count).map { value(confidence, row: index, column: $0) }
             guard let classIndex = scores.indices.max(by: { scores[$0] < scores[$1] }) else { return nil }
             let score = scores[classIndex]
             guard score >= minimumConfidence else { return nil }
@@ -59,7 +64,7 @@ final class ObjectDetectionService: ObjectDetecting, @unchecked Sendable {
             guard !original.isNull, original.width > 0, original.height > 0 else { return nil }
             // Core ML image coordinates begin at top-left; the overlay uses bottom-left coordinates.
             let normalized = CGRect(x: original.minX, y: 1 - original.maxY, width: original.width, height: original.height)
-            return DetectedObject(label: labels[classIndex], confidence: score, boundingBox: normalized)
+            return DetectedObject(label: Self.supportedLabels[classIndex], confidence: score, boundingBox: normalized)
         }
     }
 
